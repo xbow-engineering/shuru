@@ -1,3 +1,14 @@
+/// `eprintln!` that drops write errors. PID 1 must outlive a console it
+/// cannot write to: `eprintln!` panics on a failed write, and the panic
+/// takes the guest down with it.
+#[cfg(target_os = "linux")]
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 #[cfg(any(target_os = "linux", test))]
 mod identity;
 
@@ -5,31 +16,77 @@ mod identity;
 mod ext4;
 
 #[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
+mod children;
+#[cfg(target_os = "linux")]
 mod services;
+
+#[cfg(target_os = "linux")]
+mod sessions;
 
 #[cfg(target_os = "linux")]
 mod disk;
 
 #[cfg(target_os = "linux")]
+mod files;
+
+#[cfg(target_os = "linux")]
+mod ports;
+
+#[cfg(target_os = "linux")]
+mod user;
+
+/// How the guest stops its VM. An x86_64 guest has no ACPI sleep registers
+/// to power off with, so it resets through the keyboard controller
+/// (reboot=k), which the VMM takes as the end of the VM.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const POWER_OFF: libc::c_int = libc::LINUX_REBOOT_CMD_RESTART;
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+const POWER_OFF: libc::c_int = libc::LINUX_REBOOT_CMD_POWER_OFF;
+
+#[cfg(target_os = "linux")]
 mod guest {
     use std::io::{Read, Write};
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     use shuru_proto::frame;
     use shuru_proto::{
-        ChmodRequest, CopyRequest, DirEntry, DiscardRequest, DownloadProgress, DownloadRequest,
+        ChmodRequest, ChownRequest, CopyRequest, DiscardRequest, DownloadProgress, DownloadRequest,
         ExecRequest, ForwardRequest, ForwardResponse, FsOkResponse, MkdirRequest, MountRequest,
-        MountResponse, ReadDirRequest, ReadDirResponse, ReadFileRequest, RemoveRequest,
-        RenameRequest, StatRequest, StatResponse, WatchEvent, WatchRequest, WriteFileRequest,
-        WriteFileResponse,
+        MountResponse, ReadDirRequest, ReadFileRequest, RemoveRequest, RenameRequest, StatRequest,
+        StatResponse, WatchEvent, WatchRequest, WriteFileRequest,
     };
     use shuru_proto::{VSOCK_PORT, VSOCK_PORT_FORWARD};
 
-    /// Process groups of running execs, by the id the host started them with.
-    static EXECS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, i32>>> =
-        std::sync::LazyLock::new(Default::default);
+    // _IO('R', 0x07): reseed the kernel CRNG now rather than on its timer.
+    const RNDRESEEDCRNG: libc::Ioctl = 0x5207;
+    const FORWARD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    const FORWARD_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Running execs, by the id the host started them with.
+    static EXECS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Scope>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    static NEXT_EXEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// What a kill of an exec reaches: its cgroup, or with none the process
+    /// group of its process until that is reaped.
+    enum Scope {
+        Cgroup(crate::cgroup::Cgroup),
+        Group(crate::children::Watch),
+    }
+
+    impl Scope {
+        fn signal(&self, signal: libc::c_int) {
+            match self {
+                Scope::Cgroup(cgroup) => cgroup.signal(signal),
+                Scope::Group(leader) => crate::children::signal(*leader, true, signal),
+            }
+        }
+    }
 
     fn uptime_ms() -> f64 {
         let mut ts = libc::timespec {
@@ -96,7 +153,7 @@ mod guest {
             )
         };
         if ret != 0 {
-            eprintln!(
+            log!(
                 "shuru-guest: failed to mount {} on {}: {}",
                 source,
                 target,
@@ -142,7 +199,7 @@ mod guest {
             "cgroup2",
             "/sys/fs/cgroup",
             "cgroup2",
-            Some("nsdelegate,memory_recursiveprot"),
+            Some("nsdelegate,memory_recursiveprot,favordynmods"),
         ) {
             return;
         }
@@ -155,9 +212,10 @@ mod guest {
                 "/sys/fs/cgroup/cgroup.subtree_control",
                 format!("+{}", name),
             ) {
-                eprintln!(
+                log!(
                     "shuru-guest: failed to enable cgroup controller {}: {}",
-                    name, e
+                    name,
+                    e
                 );
             }
         }
@@ -226,7 +284,7 @@ mod guest {
             return Err(format!("failed to mount overlay at {}", guest_path));
         }
 
-        eprintln!("shuru-guest: mounted {} -> {} (overlay)", tag, guest_path);
+        log!("shuru-guest: mounted {} -> {} (overlay)", tag, guest_path);
         Ok(())
     }
 
@@ -237,7 +295,7 @@ mod guest {
                 tag, guest_path
             ));
         }
-        eprintln!("shuru-guest: mounted {} -> {} (direct rw)", tag, guest_path);
+        log!("shuru-guest: mounted {} -> {} (direct rw)", tag, guest_path);
         Ok(())
     }
 
@@ -253,13 +311,13 @@ mod guest {
 
             let display_name = String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]);
             if libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut ifr) < 0 {
-                eprintln!("shuru-guest: failed to get {} flags", display_name);
+                log!("shuru-guest: failed to get {} flags", display_name);
                 return;
             }
 
             ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
             if libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &ifr) < 0 {
-                eprintln!("shuru-guest: failed to bring up {}", display_name);
+                log!("shuru-guest: failed to bring up {}", display_name);
             }
         }
     }
@@ -312,20 +370,9 @@ mod guest {
         std::fs::write("/etc/resolv.conf", "nameserver 10.0.0.1\n").expect("configure DNS");
     }
 
-    fn reap_zombies() {
-        loop {
-            let mut status: libc::c_int = 0;
-            let ret = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if ret <= 0 {
-                break;
-            }
-            crate::services::reaped(ret, status);
-        }
-    }
-
     fn create_vsock_listener(port: u32) -> i32 {
         unsafe {
-            let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0);
+            let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
             if fd < 0 {
                 panic!(
                     "shuru-guest: failed to create vsock socket: {}",
@@ -402,22 +449,38 @@ mod guest {
         }
     }
 
-    fn authenticate(
-        stream: &mut std::net::TcpStream,
-        identity: &shuru_proto::hello::Identity,
-    ) -> std::io::Result<()> {
+    fn authenticate(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
         let timeout = Some(std::time::Duration::from_secs(2));
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
-        identity.accept(stream)?;
+        crate::identity::current().accept(stream)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)
     }
 
-    fn handle_connection(fd: i32, identity: shuru_proto::hello::Identity) {
+    /// Sets the wall clock and reseeds the RNG, then takes the new identity.
+    fn restore(restore: &shuru_proto::hello::Restore) -> std::io::Result<()> {
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        now.tv_sec = restore.realtime_ns.div_euclid(1_000_000_000) as _;
+        now.tv_nsec = restore.realtime_ns.rem_euclid(1_000_000_000) as _;
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &now) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut random = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/urandom")?;
+        random.write_all(&restore.seed)?;
+        if unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        crate::identity::set(restore.identity);
+        Ok(())
+    }
+
+    fn handle_connection(fd: i32) {
         // SAFETY: fd is a valid socket from accept()
         let mut stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        if authenticate(&mut stream, &identity).is_err() {
+        if authenticate(&mut stream).is_err() {
             return;
         }
         let _ = stream.set_nodelay(true);
@@ -456,8 +519,9 @@ mod guest {
                 }
                 frame::KILL_REQ => {
                     if let Ok(req) = serde_json::from_slice::<shuru_proto::KillRequest>(&payload) {
-                        if let Some(pgid) = EXECS.lock().unwrap().get(&req.id) {
-                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        let scope = EXECS.lock().unwrap().get(&req.id).cloned();
+                        if let Some(scope) = scope {
+                            scope.signal(libc::SIGKILL);
                         }
                     }
                     let _ = frame::write_frame(&mut writer, frame::KILL_RESP, &[]);
@@ -500,7 +564,12 @@ mod guest {
 
                     // Services declared by the image must be ready before a
                     // command runs against them (RFC 0004).
-                    if let Err(msg) = crate::services::wait_ready() {
+                    let ready = if req.before_services {
+                        Ok(())
+                    } else {
+                        crate::services::wait_ready()
+                    };
+                    if let Err(msg) = ready {
                         let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
                         continue;
                     }
@@ -519,6 +588,49 @@ mod guest {
                     handle_piped_exec(&req, reader, writer);
                     return;
                 }
+                frame::SESSION_START => {
+                    let req: shuru_proto::SessionStart = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("invalid session request: {}", e);
+                            let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
+                            continue;
+                        }
+                    };
+                    if req.exec.argv.is_empty() {
+                        let _ = frame::write_frame(&mut writer, frame::ERROR, b"empty argv");
+                        continue;
+                    }
+                    if let Err(msg) = crate::services::wait_ready() {
+                        let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
+                        continue;
+                    }
+                    crate::sessions::start(req, writer);
+                    return;
+                }
+                frame::SESSION_ATTACH => {
+                    match serde_json::from_slice::<shuru_proto::SessionAttach>(&payload) {
+                        Ok(req) => crate::sessions::attach(req, writer),
+                        Err(e) => {
+                            let msg = format!("invalid attach request: {}", e);
+                            let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
+                        }
+                    }
+                    return;
+                }
+                frame::SESSION_LIST => {
+                    let list = crate::sessions::list();
+                    let _ = frame::send_json(&mut writer, frame::SESSION_LIST_RESP, &list);
+                }
+                frame::SESSION_KILL => {
+                    match serde_json::from_slice::<shuru_proto::SessionKill>(&payload) {
+                        Ok(req) => crate::sessions::kill(req, &mut writer),
+                        Err(e) => {
+                            let msg = format!("invalid kill request: {}", e);
+                            let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
+                        }
+                    }
+                }
                 frame::WATCH_REQ => {
                     let req: WatchRequest = match serde_json::from_slice(&payload) {
                         Ok(r) => r,
@@ -528,7 +640,15 @@ mod guest {
                             continue;
                         }
                     };
-                    handle_watch(&req, writer);
+                    if req.detail {
+                        crate::files::watch(&req, writer);
+                    } else {
+                        handle_watch(&req, writer);
+                    }
+                    return;
+                }
+                frame::PORTS_WATCH_REQ => {
+                    crate::ports::watch(writer);
                     return;
                 }
                 frame::READ_FILE_REQ => {
@@ -551,7 +671,7 @@ mod guest {
                             continue;
                         }
                     };
-                    handle_write_file(&req, &mut reader, &mut writer);
+                    crate::files::write(&req, &mut reader, &mut writer);
                 }
                 frame::MKDIR_REQ => {
                     let req: MkdirRequest = match serde_json::from_slice(&payload) {
@@ -573,7 +693,7 @@ mod guest {
                             continue;
                         }
                     };
-                    handle_read_dir(&req, &mut writer);
+                    crate::files::read_dir(&req, &mut writer);
                 }
                 frame::STAT_REQ => {
                     let req: StatRequest = match serde_json::from_slice(&payload) {
@@ -628,7 +748,7 @@ mod guest {
                             continue;
                         }
                     };
-                    handle_copy(&req, &mut writer);
+                    crate::files::copy(&req, &mut writer);
                 }
                 frame::CHMOD_REQ => {
                     let req: ChmodRequest = match serde_json::from_slice(&payload) {
@@ -639,7 +759,18 @@ mod guest {
                             continue;
                         }
                     };
-                    handle_chmod(&req, &mut writer);
+                    crate::files::chmod(&req, &mut writer);
+                }
+                frame::CHOWN_REQ => {
+                    let req: ChownRequest = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("invalid chown request: {}", e);
+                            let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
+                            continue;
+                        }
+                    };
+                    crate::files::chown(&req, &mut writer);
                 }
                 frame::DOWNLOAD_REQ => {
                     let req: DownloadRequest = match serde_json::from_slice(&payload) {
@@ -666,6 +797,26 @@ mod guest {
                             );
                         }
                     }
+                }
+                frame::SERVICE_ENV_REQ => {
+                    let result = serde_json::from_slice::<shuru_proto::ServiceEnv>(&payload)
+                        .map_err(|e| format!("invalid service env: {}", e))
+                        .and_then(|req| crate::services::start_all(&req.env));
+                    let _ = match result {
+                        Ok(_) => frame::write_frame(&mut writer, frame::SERVICE_ENV_RESP, &[]),
+                        Err(msg) => frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes()),
+                    };
+                }
+                frame::RESTORE_REQ => {
+                    let result = shuru_proto::hello::Restore::decode(&payload)
+                        .ok_or_else(|| std::io::Error::other("invalid restore request"))
+                        .and_then(|r| restore(&r));
+                    let _ = match result {
+                        Ok(()) => frame::write_frame(&mut writer, frame::RESTORE_RESP, &[]),
+                        Err(e) => {
+                            frame::write_frame(&mut writer, frame::ERROR, e.to_string().as_bytes())
+                        }
+                    };
                 }
                 _ => {} // unknown type, skip
             }
@@ -697,47 +848,10 @@ mod guest {
         }
     }
 
-    fn handle_write_file(req: &WriteFileRequest, reader: &mut impl Read, writer: &mut impl Write) {
-        let respond = |writer: &mut _, error: Option<String>| {
-            let resp = WriteFileResponse {
-                ok: error.is_none(),
-                error,
-            };
-            let _ = frame::send_json(writer, frame::WRITE_FILE_RESP, &resp);
-        };
-
-        if let Some(parent) = std::path::Path::new(&req.path).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut file =
-            std::fs::File::create(&req.path).map_err(|e| format!("write_file {}: {}", req.path, e));
-
-        // Every chunk is read even after a failure, so the host gets the
-        // error rather than a closed connection.
-        let mut received = 0u64;
-        while received < req.len {
-            let chunk = match frame::read_frame(reader) {
-                Ok(Some((frame::WRITE_FILE_DATA, chunk))) if !chunk.is_empty() => chunk,
-                _ => return respond(writer, Some("expected WRITE_FILE_DATA frame".into())),
-            };
-            received += chunk.len() as u64;
-            if received > req.len {
-                let msg = format!("length mismatch: expected {}, got {}", req.len, received);
-                return respond(writer, Some(msg));
-            }
-            if let Ok(f) = &mut file {
-                if let Err(e) = f.write_all(&chunk) {
-                    file = Err(format!("write_file {}: {}", req.path, e));
-                }
-            }
-        }
-        respond(writer, file.err());
-    }
-
     fn send_fs_ok(writer: &mut impl Write) {
         let resp = FsOkResponse {
             ok: true,
-            error: None,
+            ..Default::default()
         };
         let _ = frame::send_json(writer, frame::FS_OK_RESP, &resp);
     }
@@ -913,32 +1027,6 @@ mod guest {
         }
     }
 
-    fn handle_read_dir(req: &ReadDirRequest, writer: &mut impl Write) {
-        match std::fs::read_dir(&req.path) {
-            Ok(iter) => {
-                let mut entries = Vec::new();
-                for entry in iter.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let meta = entry.metadata();
-                    let (entry_type, size) = match &meta {
-                        Ok(m) if m.file_type().is_symlink() => ("symlink", m.len()),
-                        Ok(m) if m.is_dir() => ("dir", m.len()),
-                        Ok(m) => ("file", m.len()),
-                        Err(_) => ("file", 0),
-                    };
-                    entries.push(DirEntry {
-                        name,
-                        entry_type: entry_type.to_string(),
-                        size,
-                    });
-                }
-                let resp = ReadDirResponse { entries };
-                let _ = frame::send_json(writer, frame::READ_DIR_RESP, &resp);
-            }
-            Err(e) => send_fs_err(writer, format!("read_dir {}: {}", req.path, e)),
-        }
-    }
-
     fn handle_stat(req: &StatRequest, writer: &mut impl Write) {
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(&req.path) {
@@ -964,8 +1052,11 @@ mod guest {
     }
 
     fn handle_remove(req: &RemoveRequest, writer: &mut impl Write) {
-        let result = if req.recursive {
+        let is_dir = std::fs::symlink_metadata(&req.path).is_ok_and(|m| m.is_dir());
+        let result = if req.recursive && is_dir {
             std::fs::remove_dir_all(&req.path)
+        } else if req.recursive {
+            std::fs::remove_file(&req.path)
         } else {
             std::fs::remove_file(&req.path).or_else(|_| std::fs::remove_dir(&req.path))
         };
@@ -1079,81 +1170,20 @@ mod guest {
         }
     }
 
-    fn handle_copy(req: &CopyRequest, writer: &mut impl Write) {
-        let result = if req.recursive {
-            copy_dir_recursive(
-                std::path::Path::new(&req.src),
-                std::path::Path::new(&req.dst),
-            )
-        } else {
-            std::fs::copy(&req.src, &req.dst).map(|_| ())
-        };
-        match result {
-            Ok(()) => send_fs_ok(writer),
-            Err(e) => send_fs_err(writer, format!("copy {} -> {}: {}", req.src, req.dst, e)),
-        }
-    }
-
-    /// Iterative directory copy. Preserves permissions, detects self-copy
-    /// via dev+ino to prevent infinite loops.
-    /// Inspired by https://github.com/mdunsmuir/copy_dir (MIT).
-    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
-
-        // Detect copying a directory into itself (would loop forever).
-        let dst_id = if dst.exists() {
-            let m = std::fs::metadata(dst)?;
-            Some((m.dev(), m.ino()))
-        } else {
-            std::fs::create_dir_all(dst)?;
-            let m = std::fs::metadata(dst)?;
-            Some((m.dev(), m.ino()))
-        };
-
-        let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
-        while let Some((s, d)) = stack.pop() {
-            let src_meta = std::fs::metadata(&s)?;
-            std::fs::create_dir_all(&d)?;
-
-            for entry in std::fs::read_dir(&s)? {
-                let entry = entry?;
-                let src_child = entry.path();
-                let dst_child = d.join(entry.file_name());
-                let ft = entry.file_type()?;
-
-                if ft.is_dir() {
-                    // Skip if this dir IS the destination (self-copy guard).
-                    let child_meta = std::fs::metadata(&src_child)?;
-                    let child_id = (child_meta.dev(), child_meta.ino());
-                    if dst_id == Some(child_id) {
-                        continue;
-                    }
-                    stack.push((src_child, dst_child));
-                } else {
-                    std::fs::copy(&src_child, &dst_child)?;
-                }
-            }
-
-            // Preserve source directory permissions.
-            std::fs::set_permissions(&d, src_meta.permissions())?;
-        }
-        Ok(())
-    }
-
-    fn handle_chmod(req: &ChmodRequest, writer: &mut impl Write) {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(req.mode);
-        match std::fs::set_permissions(&req.path, perms) {
-            Ok(()) => send_fs_ok(writer),
-            Err(e) => send_fs_err(writer, format!("chmod {}: {}", req.path, e)),
-        }
-    }
-
     fn handle_piped_exec(
         req: &ExecRequest,
         vsock_reader: std::net::TcpStream,
         vsock_writer: std::net::TcpStream,
     ) {
+        let account = match crate::user::of(&req.run_as) {
+            Ok(account) => account,
+            Err(e) => {
+                let msg = format!("failed to spawn: {}", e);
+                let mut w = vsock_writer;
+                let _ = frame::write_frame(&mut w, frame::ERROR, msg.as_bytes());
+                return;
+            }
+        };
         let mut cmd = Command::new(&req.argv[0]);
         if req.argv.len() > 1 {
             cmd.args(&req.argv[1..]);
@@ -1161,27 +1191,62 @@ mod guest {
         for (k, v) in &req.env {
             cmd.env(k, v);
         }
-        if let Some(ref cwd) = req.cwd {
+        if let (None, Some(cwd)) = (&account, &req.cwd) {
             cmd.current_dir(cwd);
         }
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        // Put the child in its own process group so we can kill the
-        // entire group (sh + any children) with a single signal.
+        let name = format!(
+            "exec-{}",
+            NEXT_EXEC.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let cgroup = match crate::cgroup::Cgroup::create(&name) {
+            Ok(cgroup) => Some(cgroup),
+            Err(e) => {
+                log!("shuru-guest: exec without a cgroup: {}", e);
+                None
+            }
+        };
+        let procs = match cgroup.as_ref().map(|c| c.procs()).transpose() {
+            Ok(procs) => procs,
+            Err(e) => {
+                let msg = format!("failed to spawn: {}", e);
+                let mut w = vsock_writer;
+                let _ = frame::write_frame(&mut w, frame::ERROR, msg.as_bytes());
+                return;
+            }
+        };
+        let procs_fd = procs.as_ref().map(|fd| fd.as_raw_fd());
+        // Its own process group too, which a terminal program may expect.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                if let Some(fd) = procs_fd {
+                    crate::cgroup::join(fd)?;
+                }
                 libc::setpgid(0, 0);
                 Ok(())
             });
         }
+        if let Some(account) = &account {
+            if let Err(e) = account.apply(&mut cmd, &req.env, req.cwd.as_deref()) {
+                let msg = format!("failed to spawn: {}", e);
+                let mut w = vsock_writer;
+                let _ = frame::write_frame(&mut w, frame::ERROR, msg.as_bytes());
+                return;
+            }
+        }
 
-        match cmd.spawn() {
-            Ok(mut child) => {
-                let child_pid = child.id() as i32;
+        match crate::children::spawn_waited(&mut cmd) {
+            Ok((mut child, leader, exit)) => {
+                drop(procs);
+                let scope = std::sync::Arc::new(match cgroup {
+                    Some(cgroup) => Scope::Cgroup(cgroup),
+                    None => Scope::Group(leader),
+                });
                 if let Some(id) = req.id {
-                    EXECS.lock().unwrap().insert(id, child_pid);
+                    EXECS.lock().unwrap().insert(id, scope.clone());
                 }
 
                 // Channel serializes all frame writes to prevent interleaving
@@ -1238,8 +1303,8 @@ mod guest {
                 // up. Watch for that separately and kill the group.
                 let hangup_watch = match (vsock_reader.try_clone(), std::io::pipe()) {
                     (Ok(conn), Ok((done_rx, done_tx))) => {
-                        let t =
-                            std::thread::spawn(move || kill_on_hangup(conn, child_pid, done_rx));
+                        let scope = scope.clone();
+                        let t = std::thread::spawn(move || kill_on_hangup(conn, &scope, done_rx));
                         Some((t, done_tx))
                     }
                     _ => None,
@@ -1247,6 +1312,7 @@ mod guest {
 
                 // Thread: vsock STDIN/KILL frames -> child stdin
                 let child_stdin = child.stdin.take().unwrap();
+                let input_scope = scope.clone();
                 let input_thread = std::thread::spawn(move || {
                     let mut stdin = child_stdin;
                     let mut reader = vsock_reader;
@@ -1259,8 +1325,7 @@ mod guest {
                                 let _ = stdin.flush();
                             }
                             Ok(Some((frame::KILL, _))) => {
-                                // Kill entire process group (negative pid)
-                                unsafe { libc::kill(-child_pid, libc::SIGTERM) };
+                                input_scope.signal(libc::SIGTERM);
                                 break;
                             }
                             _ => break,
@@ -1271,18 +1336,7 @@ mod guest {
                 // Wait for output to drain, then wait for child
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
-                // Forget the id and stop the hangup watch once the child has
-                // exited but before it is reaped, so a late kill cannot reach
-                // a reused pid.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        child_pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
+                let status = exit.wait();
                 if let Some(id) = req.id {
                     EXECS.lock().unwrap().remove(&id);
                 }
@@ -1290,8 +1344,11 @@ mod guest {
                     drop(done_tx);
                     let _ = t.join();
                 }
-                let status = child.wait().expect("failed to wait on child");
-                let exit_code = status.code().unwrap_or(-1);
+                let exit_code = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                };
 
                 let _ = tx.send((frame::EXIT, frame::exit_payload(exit_code).to_vec()));
                 drop(tx);
@@ -1308,9 +1365,9 @@ mod guest {
         }
     }
 
-    /// Kill the group when the host hangs up. Returns without killing once
+    /// Kill the exec when the host hangs up. Returns without killing once
     /// the write end of `done` is closed.
-    fn kill_on_hangup(conn: std::net::TcpStream, pgid: i32, done: std::io::PipeReader) {
+    fn kill_on_hangup(conn: std::net::TcpStream, scope: &Scope, done: std::io::PipeReader) {
         use std::os::unix::io::AsRawFd;
         let mut fds = [
             libc::pollfd {
@@ -1336,7 +1393,7 @@ mod guest {
                 return;
             }
             if fds[1].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
-                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                scope.signal(libc::SIGKILL);
                 return;
             }
         }
@@ -1370,7 +1427,6 @@ mod guest {
 
     fn handle_watch(req: &WatchRequest, mut writer: std::net::TcpStream) {
         use notify::{RecursiveMode, Watcher};
-        use std::os::unix::io::AsRawFd;
 
         // Watch the overlay mount directly. Linux >= 5.11 propagates inotify
         // events from the upper layer through to the merged mount, so we see
@@ -1407,8 +1463,6 @@ mod guest {
                 b.build().unwrap()
             })
         };
-
-        let vsock_raw = writer.as_raw_fd();
 
         loop {
             // Block until next event (or timeout to check vsock hangup)
@@ -1471,22 +1525,23 @@ mod guest {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
 
-            // Check vsock hangup
-            let mut vfds = [libc::pollfd {
-                fd: vsock_raw,
-                events: 0,
-                revents: 0,
-            }];
-            unsafe { libc::poll(vfds.as_mut_ptr(), 1, 0) };
-            if vfds[0].revents & libc::POLLHUP != 0 {
+            if crate::files::hung_up(&writer) {
                 break;
             }
         }
     }
 
     fn handle_tty_exec(vsock_fd: i32, req: &ExecRequest) {
-        use std::ffi::CString;
-
+        let account = crate::user::of(&req.run_as);
+        let account = match account {
+            Ok(account) => account,
+            Err(e) => {
+                let msg = format!("failed to spawn: {}", e);
+                write_frame_fd(vsock_fd, frame::ERROR, msg.as_bytes());
+                unsafe { libc::close(vsock_fd) };
+                return;
+            }
+        };
         unsafe {
             // Set up initial winsize
             let ws = libc::winsize {
@@ -1512,88 +1567,147 @@ mod guest {
                 return;
             }
 
-            let pid = libc::fork();
-            if pid < 0 {
+            // What the child needs of the account, made before the fork.
+            let run_as = match &account {
+                Some(account) => {
+                    let terminal = std::os::fd::BorrowedFd::borrow_raw(slave);
+                    let prepared = account.own_terminal(&terminal).and_then(|()| {
+                        Ok((
+                            account.switch(req.cwd.as_deref())?,
+                            account.env_vars(&req.env)?,
+                        ))
+                    });
+                    match prepared {
+                        Ok(prepared) => Some(prepared),
+                        Err(e) => {
+                            let msg = format!("failed to spawn: {}", e);
+                            write_frame_fd(vsock_fd, frame::ERROR, msg.as_bytes());
+                            libc::close(master);
+                            libc::close(slave);
+                            libc::close(vsock_fd);
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            let exit = crate::children::Exit::default();
+            let status = exit.clone();
+            let forked = crate::children::start(
+                || {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        tty_child(master, slave, vsock_fd, req, run_as.as_ref());
+                    }
+                    if pid < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(pid)
+                    }
+                },
+                Box::new(move |s| status.set(s)),
+            );
+            let Ok(child) = forked else {
                 write_frame_fd(vsock_fd, frame::ERROR, b"fork failed");
                 libc::close(master);
                 libc::close(slave);
                 libc::close(vsock_fd);
                 return;
-            }
-
-            if pid == 0 {
-                // === CHILD ===
-                libc::close(master);
-                libc::close(vsock_fd);
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
-                libc::dup2(slave, 0);
-                libc::dup2(slave, 1);
-                libc::dup2(slave, 2);
-                if slave > 2 {
-                    libc::close(slave);
-                }
-
-                // Close any other inherited fds
-                for fd in 3..1024 {
-                    libc::close(fd);
-                }
-
-                // Change directory if requested
-                if let Some(ref cwd) = req.cwd {
-                    if let Ok(dir) = CString::new(cwd.as_str()) {
-                        libc::chdir(dir.as_ptr());
-                    }
-                }
-
-                // Set environment
-                for (k, v) in &req.env {
-                    if let Ok(var) = CString::new(format!("{}={}", k, v)) {
-                        libc::putenv(var.into_raw());
-                    }
-                }
-                if !req.env.contains_key("TERM") {
-                    let term = CString::new("TERM=xterm-256color").unwrap();
-                    libc::putenv(term.into_raw());
-                }
-                if !req.env.contains_key("PATH") {
-                    let path = CString::new(
-                        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    )
-                    .unwrap();
-                    libc::putenv(path.into_raw());
-                }
-
-                // Build argv and exec
-                let c_args: Vec<CString> = req
-                    .argv
-                    .iter()
-                    .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
-                    .collect();
-                let c_argv: Vec<*const libc::c_char> = c_args
-                    .iter()
-                    .map(|s| s.as_ptr())
-                    .chain(std::iter::once(std::ptr::null()))
-                    .collect();
-
-                libc::execvp(c_argv[0], c_argv.as_ptr());
-
-                // If execvp returns, it failed - print error to the PTY
-                let err = std::io::Error::last_os_error();
-                let msg = format!("shuru: {}: {}\n", req.argv[0], err);
-                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-                libc::_exit(127);
-            }
-
+            };
             // === PARENT ===
             libc::close(slave);
-            pty_poll_loop(vsock_fd, master, pid);
+            pty_poll_loop(vsock_fd, master, child, &exit);
             libc::close(master);
             libc::close(vsock_fd);
         }
     }
 
-    fn pty_poll_loop(vsock_fd: i32, master_fd: i32, child_pid: libc::pid_t) {
+    /// The child side of a tty exec, between fork and exec.
+    unsafe fn tty_child(
+        master: i32,
+        slave: i32,
+        vsock_fd: i32,
+        req: &ExecRequest,
+        run_as: Option<&(crate::user::Switch, Vec<std::ffi::CString>)>,
+    ) -> ! {
+        use std::ffi::CString;
+
+        libc::close(master);
+        libc::close(vsock_fd);
+        libc::setsid();
+        libc::ioctl(slave, libc::TIOCSCTTY, 0);
+        libc::dup2(slave, 0);
+        libc::dup2(slave, 1);
+        libc::dup2(slave, 2);
+        if slave > 2 {
+            libc::close(slave);
+        }
+
+        // Close any other inherited fds
+        for fd in 3..1024 {
+            libc::close(fd);
+        }
+
+        if let Some((switch, env)) = run_as {
+            if let Err(e) = switch.enter() {
+                let msg = format!("shuru: cannot run as the user: {}\n", e);
+                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+                libc::_exit(126);
+            }
+            for var in env {
+                libc::putenv(var.as_ptr() as *mut libc::c_char);
+            }
+        } else if let Some(ref cwd) = req.cwd {
+            if let Ok(dir) = CString::new(cwd.as_str()) {
+                libc::chdir(dir.as_ptr());
+            }
+        }
+
+        // Set environment
+        for (k, v) in &req.env {
+            if let Ok(var) = CString::new(format!("{}={}", k, v)) {
+                libc::putenv(var.into_raw());
+            }
+        }
+        if !req.env.contains_key("TERM") {
+            let term = CString::new("TERM=xterm-256color").unwrap();
+            libc::putenv(term.into_raw());
+        }
+        if !req.env.contains_key("PATH") {
+            let path =
+                CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                    .unwrap();
+            libc::putenv(path.into_raw());
+        }
+
+        // Build argv and exec
+        let c_args: Vec<CString> = req
+            .argv
+            .iter()
+            .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+            .collect();
+        let c_argv: Vec<*const libc::c_char> = c_args
+            .iter()
+            .map(|s| s.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+
+        libc::execvp(c_argv[0], c_argv.as_ptr());
+
+        // If execvp returns, it failed - print error to the PTY
+        let err = std::io::Error::last_os_error();
+        let msg = format!("shuru: {}: {}\n", req.argv[0], err);
+        libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+        libc::_exit(127);
+    }
+
+    fn pty_poll_loop(
+        vsock_fd: i32,
+        master_fd: i32,
+        child: crate::children::Watch,
+        exit: &crate::children::Exit,
+    ) {
         let mut vsock_buf: Vec<u8> = Vec::new();
         let mut read_buf = [0u8; 4096];
 
@@ -1630,10 +1744,7 @@ mod guest {
                     )
                 };
                 if n <= 0 {
-                    // Host disconnected — signal child and exit
-                    unsafe {
-                        libc::kill(child_pid, libc::SIGHUP);
-                    }
+                    crate::children::signal(child, false, libc::SIGHUP);
                     break;
                 }
                 vsock_buf.extend_from_slice(&read_buf[..n as usize]);
@@ -1670,9 +1781,7 @@ mod guest {
             }
 
             if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                unsafe {
-                    libc::kill(child_pid, libc::SIGHUP);
-                }
+                crate::children::signal(child, false, libc::SIGHUP);
                 break;
             }
 
@@ -1709,11 +1818,7 @@ mod guest {
             }
         }
 
-        // Wait for child and send exit code
-        let mut status: libc::c_int = 0;
-        unsafe {
-            libc::waitpid(child_pid, &mut status, 0);
-        }
+        let status = exit.wait();
 
         let exit_code = if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
@@ -1726,24 +1831,30 @@ mod guest {
         write_frame_fd(vsock_fd, frame::EXIT, &frame::exit_payload(exit_code));
     }
 
-    fn forward_accept_loop(listener_fd: i32, identity: shuru_proto::hello::Identity) {
+    fn forward_accept_loop(listener_fd: i32) {
         loop {
-            let client_fd =
-                unsafe { libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            let client_fd = unsafe {
+                libc::accept4(
+                    listener_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC,
+                )
+            };
 
             if client_fd < 0 {
                 continue;
             }
 
             std::thread::spawn(move || {
-                handle_forward_connection(client_fd, identity);
+                handle_forward_connection(client_fd);
             });
         }
     }
 
-    fn handle_forward_connection(fd: i32, identity: shuru_proto::hello::Identity) {
+    fn handle_forward_connection(fd: i32) {
         let mut stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        if authenticate(&mut stream, &identity).is_err() {
+        if authenticate(&mut stream).is_err() {
             return;
         }
         let _ = stream.set_nodelay(true);
@@ -1766,14 +1877,13 @@ mod guest {
             }
         };
 
-        // Connect to the target port on localhost inside the guest
-        let tcp_stream = match std::net::TcpStream::connect(("127.0.0.1", req.port)) {
+        let host = req.host.as_deref().unwrap_or("127.0.0.1");
+        let tcp_stream = match forward_connect(host, req.port) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("shuru-guest: forward to port {} failed: {}", req.port, e);
                 let resp = ForwardResponse {
                     status: "error".into(),
-                    message: Some(format!("connection refused: {}", e)),
+                    message: Some(format!("connect to {host}:{}: {e}", req.port)),
                 };
                 let _ = frame::send_json(&mut stream, frame::FWD_RESP, &resp);
                 return;
@@ -1790,18 +1900,52 @@ mod guest {
         }
 
         // Bidirectional relay between vsock and TCP
-        forward_relay(stream, tcp_stream);
+        forward_relay(stream, tcp_stream, req.whole_close);
     }
 
-    fn forward_relay(vsock: std::net::TcpStream, tcp: std::net::TcpStream) {
+    fn forward_connect(host: &str, port: u16) -> std::io::Result<std::net::TcpStream> {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+        // Loopback whatever the image has in /etc/hosts (RFC 6761).
+        let addrs: Vec<SocketAddr> = if host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        {
+            vec![
+                (Ipv4Addr::LOCALHOST, port).into(),
+                (Ipv6Addr::LOCALHOST, port).into(),
+            ]
+        } else {
+            (host, port).to_socket_addrs()?.collect()
+        };
+        let mut last = None;
+        for addr in addrs {
+            match std::net::TcpStream::connect_timeout(&addr, FORWARD_CONNECT_TIMEOUT) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no address found")
+        }))
+    }
+
+    fn forward_relay(vsock: std::net::TcpStream, tcp: std::net::TcpStream, whole_close: bool) {
         let mut vsock_read = vsock.try_clone().expect("clone vsock");
         let mut tcp_write = tcp.try_clone().expect("clone tcp");
         let mut tcp_read = tcp;
         let mut vsock_write = vsock;
+        // The host gives up on a stalled target, so the guest does too.
+        if whole_close {
+            let _ = tcp_write.set_write_timeout(Some(FORWARD_STALL));
+        }
 
         let t1 = std::thread::spawn(move || {
             let _ = std::io::copy(&mut vsock_read, &mut tcp_write);
-            let _ = tcp_write.shutdown(std::net::Shutdown::Write);
+            // Shutting down both ways also ends the read of the other thread.
+            let how = if whole_close {
+                std::net::Shutdown::Both
+            } else {
+                std::net::Shutdown::Write
+            };
+            let _ = tcp_write.shutdown(how);
         });
         let t2 = std::thread::spawn(move || {
             let _ = std::io::copy(&mut tcp_read, &mut vsock_write);
@@ -1811,14 +1955,10 @@ mod guest {
         let _ = t2.join();
     }
 
-    extern "C" fn sigchld_handler(_: libc::c_int) {
-        // Noop — actual reaping happens in the main loop
-    }
-
     extern "C" fn sigterm_handler(_: libc::c_int) {
         unsafe {
             libc::sync();
-            libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+            libc::reboot(crate::POWER_OFF);
         }
     }
 
@@ -1835,7 +1975,7 @@ mod guest {
         if let Err(e) = crate::disk::boot() {
             stage(&format!("root boot failed: {e}"));
             unsafe {
-                libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+                libc::reboot(crate::POWER_OFF);
             }
             loop {
                 std::thread::park();
@@ -1845,7 +1985,7 @@ mod guest {
         if let Err(e) = crate::disk::check_root() {
             stage(&format!("root boot failed: {e}"));
             unsafe {
-                libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+                libc::reboot(crate::POWER_OFF);
             }
             loop {
                 std::thread::park();
@@ -1855,12 +1995,13 @@ mod guest {
         ensure_stdio();
         stage("filesystems mounted");
 
-        let identity = std::fs::read_to_string("/proc/cmdline")
+        let boot_identity = std::fs::read_to_string("/proc/cmdline")
             .and_then(|cmdline| crate::identity::parse(&cmdline))
             .unwrap_or_else(|_| {
-                eprintln!("shuru-guest: missing or invalid guest identity");
+                log!("shuru-guest: missing or invalid guest identity");
                 std::process::exit(1);
             });
+        crate::identity::set(boot_identity);
 
         // Set hostname
         let hostname = b"shuru\0";
@@ -1871,17 +2012,15 @@ mod guest {
         setup_networking();
         stage("networking ready");
 
-        let started = crate::services::start_all();
-        if started > 0 {
-            stage(&format!("{} service(s) starting", started));
+        if let Err(e) = crate::cgroup::init() {
+            log!("shuru-guest: no exec cgroups: {}", e);
         }
+        crate::children::start_reaper().expect("start the reaper");
+
+        crate::services::start_after_wait();
 
         // Register signal handlers (PID 1 has no default signal dispositions)
         unsafe {
-            libc::signal(
-                libc::SIGCHLD,
-                sigchld_handler as *const () as libc::sighandler_t,
-            );
             libc::signal(
                 libc::SIGTERM,
                 sigterm_handler as *const () as libc::sighandler_t,
@@ -1901,25 +2040,28 @@ mod guest {
             VSOCK_PORT_FORWARD
         ));
         std::thread::spawn(move || {
-            forward_accept_loop(fwd_listener_fd, identity);
+            forward_accept_loop(fwd_listener_fd);
         });
 
         loop {
-            let client_fd =
-                unsafe { libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            let client_fd = unsafe {
+                libc::accept4(
+                    listener_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC,
+                )
+            };
 
             if client_fd < 0 {
-                reap_zombies();
                 continue;
             }
 
-            eprintln!("shuru-guest: accepted vsock connection");
+            log!("shuru-guest: accepted vsock connection");
 
             std::thread::spawn(move || {
-                handle_connection(client_fd, identity);
+                handle_connection(client_fd);
             });
-
-            reap_zombies();
         }
     }
 }

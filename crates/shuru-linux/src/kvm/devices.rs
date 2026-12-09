@@ -7,7 +7,7 @@ use kvm_ioctls::{IoEventAddress, VmFd};
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::layout;
+use super::snapshot::{self, BackendState, DeviceState, QueueState, VirtioState};
 
 // ===========================================================================
 // MMIO device traits + bus
@@ -17,6 +17,12 @@ use super::layout;
 pub trait MmioDevice: Send {
     fn read(&mut self, offset: u64, data: &mut [u8]);
     fn write(&mut self, offset: u64, data: &[u8]);
+    fn save(&self) -> io::Result<DeviceState> {
+        Err(snapshot::unsupported())
+    }
+    fn restore(&mut self, _state: &DeviceState) -> io::Result<()> {
+        Err(snapshot::unsupported())
+    }
 }
 
 /// What the bus dispatches to. Every device does its own locking, so vCPUs
@@ -24,6 +30,12 @@ pub trait MmioDevice: Send {
 pub trait MmioHandler: Send + Sync {
     fn read(&self, offset: u64, data: &mut [u8]);
     fn write(&self, offset: u64, data: &[u8]);
+    /// Called with the vCPUs paused. A device that works on its own stops
+    /// until `resume`.
+    fn save(&self) -> io::Result<DeviceState>;
+    /// Called once on a new VM, before its vCPUs first run.
+    fn restore(&self, state: &DeviceState) -> io::Result<()>;
+    fn resume(&self) {}
 }
 
 impl<T: MmioDevice> MmioHandler for Mutex<T> {
@@ -33,6 +45,14 @@ impl<T: MmioDevice> MmioHandler for Mutex<T> {
 
     fn write(&self, offset: u64, data: &[u8]) {
         self.lock().unwrap().write(offset, data);
+    }
+
+    fn save(&self) -> io::Result<DeviceState> {
+        self.lock().unwrap().save()
+    }
+
+    fn restore(&self, state: &DeviceState) -> io::Result<()> {
+        self.lock().unwrap().restore(state)
     }
 }
 
@@ -75,199 +95,6 @@ impl MmioBus {
                 entry.device.write(addr - entry.base, data);
                 return;
             }
-        }
-    }
-}
-
-// ===========================================================================
-// PL011 UART (minimal — transmit + basic RX for console mode)
-// ===========================================================================
-
-const UARTDR: u64 = 0x000;
-const UARTFR: u64 = 0x018;
-const UARTIBRD: u64 = 0x024;
-const UARTFBRD: u64 = 0x028;
-const UARTLCR_H: u64 = 0x02C;
-const UARTCR: u64 = 0x030;
-const UARTIMSC: u64 = 0x038;
-const UARTICR: u64 = 0x048;
-
-const UARTPERIPHID0: u64 = 0xFE0;
-const UARTPERIPHID1: u64 = 0xFE4;
-const UARTPERIPHID2: u64 = 0xFE8;
-const UARTPERIPHID3: u64 = 0xFEC;
-const UARTPCELLID0: u64 = 0xFF0;
-const UARTPCELLID1: u64 = 0xFF4;
-const UARTPCELLID2: u64 = 0xFF8;
-const UARTPCELLID3: u64 = 0xFFC;
-
-const UARTFR_TXFE: u32 = 1 << 7;
-const UARTFR_RXFE: u32 = 1 << 4;
-
-pub struct Pl011 {
-    write_fd: Option<RawFd>,
-    #[allow(dead_code)]
-    read_fd: Option<RawFd>,
-    lcr: u32,
-    cr: u32,
-    imsc: u32,
-    ibrd: u32,
-    fbrd: u32,
-}
-
-impl Pl011 {
-    pub fn new(write_fd: Option<RawFd>, read_fd: Option<RawFd>) -> Self {
-        Pl011 {
-            write_fd,
-            read_fd,
-            lcr: 0,
-            cr: 0x0300,
-            imsc: 0,
-            ibrd: 0,
-            fbrd: 0,
-        }
-    }
-
-    fn read_u32(&self, offset: u64) -> u32 {
-        match offset {
-            UARTDR => 0,
-            UARTFR => UARTFR_TXFE | UARTFR_RXFE,
-            UARTIBRD => self.ibrd,
-            UARTFBRD => self.fbrd,
-            UARTLCR_H => self.lcr,
-            UARTCR => self.cr,
-            UARTIMSC => self.imsc,
-            UARTPERIPHID0 => 0x11,
-            UARTPERIPHID1 => 0x10,
-            UARTPERIPHID2 => 0x34,
-            UARTPERIPHID3 => 0x00,
-            UARTPCELLID0 => 0x0D,
-            UARTPCELLID1 => 0xF0,
-            UARTPCELLID2 => 0x05,
-            UARTPCELLID3 => 0xB1,
-            _ => 0,
-        }
-    }
-
-    fn write_u32(&mut self, offset: u64, val: u32) {
-        match offset {
-            UARTDR => {
-                if let Some(fd) = self.write_fd {
-                    let byte = (val & 0xFF) as u8;
-                    unsafe {
-                        libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-                    }
-                }
-            }
-            UARTIBRD => self.ibrd = val,
-            UARTFBRD => self.fbrd = val,
-            UARTLCR_H => self.lcr = val,
-            UARTCR => self.cr = val,
-            UARTIMSC => self.imsc = val,
-            UARTICR => {}
-            _ => {}
-        }
-    }
-}
-
-impl MmioDevice for Pl011 {
-    fn read(&mut self, offset: u64, data: &mut [u8]) {
-        let val = self.read_u32(offset);
-        let len = data.len().min(4);
-        data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
-    }
-
-    fn write(&mut self, offset: u64, data: &[u8]) {
-        let mut bytes = [0u8; 4];
-        let len = data.len().min(4);
-        bytes[..len].copy_from_slice(&data[..len]);
-        self.write_u32(offset, u32::from_le_bytes(bytes));
-    }
-}
-
-// ===========================================================================
-// PL031 RTC (read-only wall clock from host, no alarm/IRQ support)
-// ===========================================================================
-
-const RTCDR: u64 = 0x000; // Data register: seconds since Unix epoch
-const RTCMR: u64 = 0x004; // Match register
-const RTCLR: u64 = 0x008; // Load register
-const RTCCR: u64 = 0x00C; // Control register (bit 0: enable)
-const RTCIMSC: u64 = 0x010; // Interrupt mask
-const RTCRIS: u64 = 0x014; // Raw interrupt status
-const RTCMIS: u64 = 0x018; // Masked interrupt status
-const RTCICR: u64 = 0x01C; // Interrupt clear
-
-const RTCPERIPHID0: u64 = 0xFE0;
-const RTCPERIPHID1: u64 = 0xFE4;
-const RTCPERIPHID2: u64 = 0xFE8;
-const RTCPERIPHID3: u64 = 0xFEC;
-const RTCPCELLID0: u64 = 0xFF0;
-const RTCPCELLID1: u64 = 0xFF4;
-const RTCPCELLID2: u64 = 0xFF8;
-const RTCPCELLID3: u64 = 0xFFC;
-
-pub struct Pl031 {
-    mr: u32,
-    cr: u32,
-    imsc: u32,
-}
-
-impl Pl031 {
-    pub fn new() -> Self {
-        Pl031 {
-            mr: 0,
-            cr: 1, // enabled
-            imsc: 0,
-        }
-    }
-
-    fn now_unix(&self) -> u32 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0)
-    }
-}
-
-impl MmioDevice for Pl031 {
-    fn read(&mut self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            RTCDR => self.now_unix(),
-            RTCMR => self.mr,
-            RTCLR => self.now_unix(),
-            RTCCR => self.cr,
-            RTCIMSC => self.imsc,
-            RTCRIS => 0,
-            RTCMIS => 0,
-            // PrimeCell ID: PL031, revision 1
-            RTCPERIPHID0 => 0x31,
-            RTCPERIPHID1 => 0x10,
-            RTCPERIPHID2 => 0x04,
-            RTCPERIPHID3 => 0x00,
-            RTCPCELLID0 => 0x0D,
-            RTCPCELLID1 => 0xF0,
-            RTCPCELLID2 => 0x05,
-            RTCPCELLID3 => 0xB1,
-            _ => 0,
-        };
-        let len = data.len().min(4);
-        data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
-    }
-
-    fn write(&mut self, offset: u64, data: &[u8]) {
-        let mut bytes = [0u8; 4];
-        let len = data.len().min(4);
-        bytes[..len].copy_from_slice(&data[..len]);
-        let val = u32::from_le_bytes(bytes);
-        match offset {
-            RTCMR => self.mr = val,
-            RTCLR => {} // guest attempts to set time - ignore, host clock is authoritative
-            RTCCR => self.cr = val & 1,
-            RTCIMSC => self.imsc = val & 1,
-            RTCICR => {}
-            _ => {}
         }
     }
 }
@@ -435,6 +262,19 @@ impl Interrupt {
     }
 }
 
+impl From<&VirtioQueueState> for QueueState {
+    fn from(q: &VirtioQueueState) -> Self {
+        QueueState {
+            size: q.size,
+            ready: q.ready,
+            desc_addr: q.desc_addr,
+            avail_addr: q.avail_addr,
+            used_addr: q.used_addr,
+            last_avail_idx: q.last_avail_idx,
+        }
+    }
+}
+
 pub trait VirtioBackend: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
@@ -463,6 +303,22 @@ pub trait VirtioBackend: Send {
         Ok(false)
     }
     fn reset(&mut self);
+    /// The backend part of a snapshot. A backend that serves its queues
+    /// itself stops until `resume`.
+    fn save(&mut self) -> io::Result<BackendState> {
+        Err(snapshot::unsupported())
+    }
+    /// Takes up a saved state where a booted device would `activate`.
+    fn restore(
+        &mut self,
+        _state: &BackendState,
+        _queues: &[VirtioQueueState],
+        _mem: &GuestMemoryMmap,
+        _interrupt: Arc<Interrupt>,
+    ) -> io::Result<()> {
+        Err(snapshot::unsupported())
+    }
+    fn resume(&mut self) {}
 }
 
 struct Core {
@@ -504,7 +360,7 @@ impl VirtioMmioDevice {
     pub fn new(
         backend: Box<dyn VirtioBackend>,
         base: u64,
-        spi: u32,
+        irq: u32,
         vm_fd: Arc<VmFd>,
         mem: GuestMemoryMmap,
     ) -> io::Result<Self> {
@@ -524,8 +380,7 @@ impl VirtioMmioDevice {
                 status: 0,
                 activated: false,
             })),
-            // KVM_IRQ_LINE on ARM: SPI N maps to intid N+32
-            interrupt: Arc::new(Interrupt::new(vm_fd.clone(), layout::spi_to_irq(spi))),
+            interrupt: Arc::new(Interrupt::new(vm_fd.clone(), irq)),
             vm_fd,
             notify: IoEventAddress::Mmio(base + VIRTIO_MMIO_QUEUE_NOTIFY),
             kicks: Vec::with_capacity(queue_count),
@@ -767,6 +622,93 @@ impl MmioHandler for VirtioMmioDevice {
             }
             _ => {}
         }
+    }
+
+    fn save(&self) -> io::Result<DeviceState> {
+        let mut core = self.core.lock().unwrap();
+        let id = core.backend.device_id();
+        let Core {
+            backend,
+            queues,
+            mem,
+            activated,
+            ..
+        } = &mut *core;
+        // Requests the guest made before the pause finish now, so none is
+        // half done in the snapshot.
+        if *activated && self.worker.is_some() {
+            for index in 0..queues.len() {
+                if backend.process_queue(index as u16, queues, mem)
+                    && queues[index].wants_interrupt(mem)
+                {
+                    self.interrupt.raise(INTERRUPT_USED);
+                }
+            }
+        }
+        let backend = backend
+            .save()
+            .map_err(|e| io::Error::new(e.kind(), format!("virtio device {id}: {e}")))?;
+        Ok(DeviceState::Virtio(VirtioState {
+            device_id: id,
+            status: core.status,
+            drv_features: core.drv_features,
+            dev_features_sel: core.dev_features_sel,
+            drv_features_sel: core.drv_features_sel,
+            queue_sel: core.queue_sel,
+            activated: core.activated,
+            interrupt_status: self.interrupt.status(),
+            queues: core.queues.iter().map(QueueState::from).collect(),
+            backend,
+        }))
+    }
+
+    fn restore(&self, state: &DeviceState) -> io::Result<()> {
+        let DeviceState::Virtio(state) = state else {
+            return Err(snapshot::mismatch());
+        };
+        let mut core = self.core.lock().unwrap();
+        if state.device_id != core.backend.device_id() || state.queues.len() != core.queues.len() {
+            return Err(snapshot::mismatch());
+        }
+        for (queue, saved) in core.queues.iter_mut().zip(&state.queues) {
+            if saved.size > queue.max_size {
+                return Err(snapshot::mismatch());
+            }
+            queue.size = saved.size;
+            queue.ready = saved.ready;
+            queue.desc_addr = saved.desc_addr;
+            queue.avail_addr = saved.avail_addr;
+            queue.used_addr = saved.used_addr;
+            queue.last_avail_idx = saved.last_avail_idx;
+        }
+        core.status = state.status;
+        core.drv_features = state.drv_features;
+        core.dev_features_sel = state.dev_features_sel;
+        core.drv_features_sel = state.drv_features_sel;
+        core.queue_sel = state.queue_sel;
+        if state.status & VIRTIO_STATUS_FEATURES_OK != 0 {
+            let features = core.drv_features & core.backend.device_features();
+            core.backend.features_ok(features);
+        }
+        core.activated = state.activated;
+        if state.activated {
+            let Core {
+                backend,
+                queues,
+                mem,
+                ..
+            } = &mut *core;
+            backend.restore(&state.backend, queues, mem, self.interrupt.clone())?;
+        }
+        drop(core);
+        if state.interrupt_status != 0 {
+            self.interrupt.raise(state.interrupt_status);
+        }
+        Ok(())
+    }
+
+    fn resume(&self) {
+        self.core.lock().unwrap().backend.resume();
     }
 }
 
@@ -1062,6 +1004,23 @@ impl VirtioBackend for BlockBackend {
     fn reset(&mut self) {
         self.negotiated = 0;
     }
+
+    fn save(&mut self) -> io::Result<BackendState> {
+        Ok(BackendState::Block)
+    }
+
+    fn restore(
+        &mut self,
+        state: &BackendState,
+        _: &[VirtioQueueState],
+        _: &GuestMemoryMmap,
+        _: Arc<Interrupt>,
+    ) -> io::Result<()> {
+        match state {
+            BackendState::Block => Ok(()),
+            _ => Err(snapshot::mismatch()),
+        }
+    }
 }
 
 // ===========================================================================
@@ -1074,9 +1033,18 @@ const VIRTIO_NET_HDR_SIZE: usize = 12;
 pub struct NetBackend {
     fd: RawFd,
     mac: [u8; 6],
+    rx: Option<NetRx>,
     rx_running: Arc<AtomicBool>,
-    rx_thread: Option<std::thread::JoinHandle<()>>,
+    // Returns the next receive ring index when it stops.
+    rx_thread: Option<std::thread::JoinHandle<u16>>,
     tx_buf: Vec<u8>,
+}
+
+/// What the receive thread needs, kept to start it again after a pause.
+struct NetRx {
+    queue: VirtioQueueState,
+    mem: GuestMemoryMmap,
+    interrupt: Arc<Interrupt>,
 }
 
 // The virtio-net header plus one Ethernet frame at the 65535-byte IP MTU.
@@ -1087,9 +1055,56 @@ impl NetBackend {
         NetBackend {
             fd,
             mac,
+            rx: None,
             rx_running: Arc::new(AtomicBool::new(false)),
             tx_buf: vec![0; MAX_TX_FRAME],
             rx_thread: None,
+        }
+    }
+
+    fn start(
+        &mut self,
+        queues: &[VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        interrupt: Arc<Interrupt>,
+    ) {
+        unsafe {
+            let flags = libc::fcntl(self.fd, libc::F_GETFL);
+            libc::fcntl(self.fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        self.rx = match queues.first() {
+            Some(q) if q.ready => Some(NetRx {
+                queue: q.clone(),
+                mem: mem.clone(),
+                interrupt,
+            }),
+            _ => None,
+        };
+        self.start_rx();
+    }
+
+    fn start_rx(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        self.rx_running.store(true, Ordering::Release);
+        let running = self.rx_running.clone();
+        let fd = self.fd;
+        let (queue, mem, interrupt) = (rx.queue.clone(), rx.mem.clone(), rx.interrupt.clone());
+        self.rx_thread = Some(
+            std::thread::Builder::new()
+                .name("shuru-net-rx".into())
+                .spawn(move || net_rx_loop(fd, mem, queue, interrupt, running))
+                .expect("failed to spawn net-rx thread"),
+        );
+    }
+
+    fn stop_rx(&mut self) {
+        self.rx_running.store(false, Ordering::Release);
+        if let Some(thread) = self.rx_thread.take() {
+            if let (Ok(next), Some(rx)) = (thread.join(), &mut self.rx) {
+                rx.queue.last_avail_idx = next;
+            }
         }
     }
 }
@@ -1126,31 +1141,7 @@ impl VirtioBackend for NetBackend {
         mem: &GuestMemoryMmap,
         interrupt: Arc<Interrupt>,
     ) {
-        // Set fd to non-blocking
-        unsafe {
-            let flags = libc::fcntl(self.fd, libc::F_GETFL);
-            libc::fcntl(self.fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-
-        // Spawn RX polling thread
-        let rx_q = match queues.first() {
-            Some(q) if q.ready => q.clone(),
-            _ => return,
-        };
-
-        self.rx_running.store(true, Ordering::Release);
-        let running = self.rx_running.clone();
-        let fd = self.fd;
-        let mem = mem.clone();
-
-        self.rx_thread = Some(
-            std::thread::Builder::new()
-                .name("shuru-net-rx".into())
-                .spawn(move || {
-                    net_rx_loop(fd, mem, rx_q, interrupt, running);
-                })
-                .expect("failed to spawn net-rx thread"),
-        );
+        self.start(queues, mem, interrupt);
     }
 
     fn process_queue(
@@ -1210,9 +1201,37 @@ impl VirtioBackend for NetBackend {
     }
 
     fn reset(&mut self) {
-        self.rx_running.store(false, Ordering::Release);
-        if let Some(h) = self.rx_thread.take() {
-            let _ = h.join();
+        self.stop_rx();
+        self.rx = None;
+    }
+
+    fn save(&mut self) -> io::Result<BackendState> {
+        self.stop_rx();
+        let rx = self.rx.as_ref().map_or(0, |rx| rx.queue.last_avail_idx);
+        Ok(BackendState::Net { rx })
+    }
+
+    fn restore(
+        &mut self,
+        state: &BackendState,
+        queues: &[VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        interrupt: Arc<Interrupt>,
+    ) -> io::Result<()> {
+        let &BackendState::Net { rx } = state else {
+            return Err(snapshot::mismatch());
+        };
+        let mut queues = queues.to_vec();
+        if let Some(queue) = queues.first_mut() {
+            queue.last_avail_idx = rx;
+        }
+        self.start(&queues, mem, interrupt);
+        Ok(())
+    }
+
+    fn resume(&mut self) {
+        if self.rx_thread.is_none() {
+            self.start_rx();
         }
     }
 }
@@ -1224,15 +1243,18 @@ impl Drop for NetBackend {
 }
 
 /// RX loop: poll socketpair → push frames into guest RX queue → inject interrupt.
+/// Returns the next ring index once `running` clears.
 fn net_rx_loop(
     fd: RawFd,
     mem: GuestMemoryMmap,
     rx_q: VirtioQueueState,
     interrupt: Arc<Interrupt>,
     running: Arc<AtomicBool>,
-) {
+) -> u16 {
     let mut last_avail = rx_q.last_avail_idx;
-    let mut used_idx: u16 = 0;
+    // Only this thread writes the used index, so memory has the current one,
+    // zero for a fresh ring.
+    let mut used_idx: u16 = mem.read_obj(GuestAddress(rx_q.used_addr + 2)).unwrap_or(0);
     // One Ethernet frame at the 65535-byte IP-MTU the proxy stack uses:
     // 14 bytes of header plus the IP payload. A datagram longer than the
     // buffer would be truncated by recv.
@@ -1296,6 +1318,7 @@ fn net_rx_loop(
             }
         }
     }
+    last_avail
 }
 
 #[cfg(test)]

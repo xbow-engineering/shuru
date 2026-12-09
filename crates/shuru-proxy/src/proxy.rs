@@ -12,16 +12,14 @@ use tracing::{debug, info, warn};
 
 use crate::config::ProxyConfig;
 use crate::dns;
+use crate::egress::{Egress, Tally};
 use crate::secrets::SecretResolver;
+use crate::secrets::Substitution;
 use crate::stack::{ConnectionId, StackCommand, StackEvent, TcpConnection};
 use crate::stream::{ChannelStream, GuestRx, GuestTx};
 use crate::substitute::RequestStream;
 use crate::tls::CertificateAuthority;
 use crate::AllowedIps;
-
-/// How often a live relay re-resolves its secrets, so a rotation reaches a
-/// long-lived connection without waiting for it to reconnect.
-const SECRET_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The async proxy engine.
 ///
@@ -42,9 +40,10 @@ pub struct ProxyEngine {
 struct Shared {
     config: Arc<ProxyConfig>,
     ca: tokio::sync::Mutex<CertificateAuthority>,
-    secrets: SecretResolver,
+    secrets: Arc<SecretResolver>,
     upstream_ssl: SslConnector,
     allowed_ips: AllowedIps,
+    egress: Arc<Egress>,
 }
 
 /// The guest side of one proxied connection.
@@ -67,14 +66,14 @@ impl ProxyEngine {
         event_rx: mpsc::UnboundedReceiver<StackEvent>,
         cmd_tx: mpsc::UnboundedSender<StackCommand>,
         ca: CertificateAuthority,
-        placeholders: HashMap<String, String>,
+        secrets: Arc<SecretResolver>,
         allowed_ips: AllowedIps,
-        upstream_ssl: SslConnector,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        let upstream_ssl = upstream_connector(&config)?;
+        let egress = Arc::new(Egress::new(config.egress_rate, std::time::Instant::now()));
         let config = Arc::new(config);
-        let secrets = SecretResolver::new(config.clone(), placeholders);
 
-        ProxyEngine {
+        Ok(ProxyEngine {
             event_rx,
             cmd_tx,
             connections: HashMap::new(),
@@ -84,8 +83,14 @@ impl ProxyEngine {
                 secrets,
                 upstream_ssl,
                 allowed_ips,
+                egress,
             }),
-        }
+        })
+    }
+
+    /// The bytes the guest sent out.
+    pub fn egress(&self) -> Arc<Egress> {
+        self.shared.egress.clone()
     }
 
     /// Run the proxy event loop.
@@ -132,17 +137,33 @@ impl ProxyEngine {
     fn handle_new_connection(&mut self, conn: TcpConnection) {
         let (data_tx, data_rx) = mpsc::unbounded_channel();
         self.connections.insert(conn.id, data_tx);
+        let tally = Arc::new(Tally::default());
         let guest = Guest {
             id: conn.id,
-            rx: GuestRx::new(conn.id, data_rx, self.cmd_tx.clone()),
-            tx: GuestTx::new(conn.id, self.cmd_tx.clone(), conn.to_guest),
+            rx: GuestRx::new(
+                conn.id,
+                data_rx,
+                self.cmd_tx.clone(),
+                tally.clone(),
+                self.shared.egress.clone(),
+            ),
+            tx: GuestTx::new(conn.id, self.cmd_tx.clone(), conn.to_guest, tally.clone()),
             cmd_tx: self.cmd_tx.clone(),
         };
         let shared = self.shared.clone();
+        let opened = shared
+            .config
+            .egress_log
+            .as_ref()
+            .map(|log| log.open(conn.dst, tally.clone()));
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(guest, conn.dst, &shared).await {
+            let result = handle_connection(guest, conn.dst, &shared, &tally).await;
+            if let Err(e) = &result {
                 debug!("connection to {} ended: {e}", conn.dst);
+            }
+            if let Some(opened) = opened {
+                opened.end(result.is_ok());
             }
         });
     }
@@ -172,6 +193,7 @@ async fn handle_connection(
     mut guest: Guest,
     dst: SocketAddr,
     shared: &Shared,
+    tally: &Tally,
 ) -> anyhow::Result<()> {
     let config = &shared.config;
     if config.public_only && !crate::config::is_public(dst.ip()) {
@@ -251,6 +273,9 @@ async fn handle_connection(
 
         let sni = extract_sni(&tls_buf);
         debug!("TLS to {dst}, SNI: {sni:?}");
+        if let Some(host) = &sni {
+            tally.set_host(host);
+        }
 
         // When a domain allowlist is active, verify the SNI matches an
         // allowed domain. This prevents connecting to non-allowed services
@@ -360,7 +385,7 @@ async fn handle_mitm(
     dst: SocketAddr,
     domain: String,
     first_chunk: Vec<u8>,
-    substitutions: Vec<(String, String)>,
+    substitutions: Vec<Substitution>,
     shared: &Shared,
 ) -> anyhow::Result<()> {
     let acceptor = {
@@ -390,9 +415,8 @@ async fn handle_mitm(
     let guest_to_upstream = async move {
         let mut buf = vec![0u8; 65536];
         let mut requests = RequestStream::new(substitutions);
-        let mut last_refresh = std::time::Instant::now();
 
-        loop {
+        'relay: loop {
             match guest_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => {
                     // A head held here belongs to a request the guest
@@ -404,20 +428,33 @@ async fn handle_mitm(
                     break;
                 }
                 Ok(n) => {
-                    // Pick up a rotated secret without waiting for the guest
-                    // to open a new connection. Cheap while the cached value
-                    // is live; a re-mint costs this connection what it would
-                    // have cost at connection setup.
-                    if !requests.is_tunnel() && last_refresh.elapsed() >= SECRET_REFRESH_INTERVAL {
-                        if let Ok(fresh) = secrets.substitutions_for_domain(&domain).await {
-                            requests.update(fresh);
+                    let mut data = &buf[..n];
+                    loop {
+                        let (out, taken) = requests.advance(data);
+                        data = &data[taken..];
+                        if !out.is_empty() && upstream_wr.write_all(&out).await.is_err() {
+                            break 'relay;
                         }
-                        last_refresh = std::time::Instant::now();
-                    }
-
-                    let out = requests.push(&buf[..n]);
-                    if !out.is_empty() && upstream_wr.write_all(&out).await.is_err() {
-                        break;
+                        if !requests.has_head() {
+                            break;
+                        }
+                        // Resolved right before each head is rewritten, so a
+                        // secret rotated, removed or refused since the last
+                        // request is never swapped in, and never in the middle
+                        // of a body, so an upload is not held up by a fetch.
+                        // What this connection had may include a secret that
+                        // is gone, so a failed resolve ends it.
+                        match secrets.substitutions_for_domain(&domain).await {
+                            Ok(fresh) => requests.update(fresh),
+                            Err(e) => {
+                                warn!("TLS to {domain} closed: {e:#}");
+                                break 'relay;
+                            }
+                        }
+                        let head = requests.release_head();
+                        if upstream_wr.write_all(&head).await.is_err() {
+                            break 'relay;
+                        }
                     }
                 }
             }

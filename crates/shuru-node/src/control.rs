@@ -14,21 +14,33 @@ use serde::{Deserialize, Serialize};
 // Room for a system CA bundle.
 pub const MAX_MESSAGE: usize = 1 << 20;
 pub const MAX_FDS: usize = 8;
+pub const SNAPSHOT_FDS: usize = 3;
 
 /// The VM to build. Descriptors follow in this order, each optional one
 /// present only when its field says so: `/dev/kvm`, kernel, initrd, disk,
-/// serial output, network socket, vsock listener.
+/// serial output, network socket, vsock listener, saved memory, saved
+/// state.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct VmmConfig {
     pub cpus: usize,
     pub memory_bytes: u64,
-    pub command_line: String,
-    pub initrd: bool,
+    pub boot: Boot,
     pub disk: Option<Disk>,
     pub serial: bool,
     pub network_mac: Option<[u8; 6]>,
     pub vsock_connections: usize,
     pub balloon: bool,
+}
+
+/// What the guest starts from.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Boot {
+    /// The kernel, and the initrd when `initrd` says so.
+    Kernel { command_line: String, initrd: bool },
+    /// The memory and state a `Snapshot` request saved. The devices must
+    /// be the ones it was taken with.
+    Snapshot,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,15 +50,20 @@ pub struct Disk {
 
 impl VmmConfig {
     pub fn fd_count(&self) -> usize {
-        3 + self.initrd as usize
+        let image = match self.boot {
+            Boot::Kernel { initrd, .. } => 1 + initrd as usize,
+            Boot::Snapshot => 2,
+        };
+        2 + image
             + self.disk.is_some() as usize
             + self.serial as usize
             + self.network_mac.is_some() as usize
     }
 }
 
-/// The network process for one sandbox. One descriptor follows: the host
-/// end of the frame socket the VM sends Ethernet on.
+/// The network process for one sandbox. Descriptors follow: the host end
+/// of the frame socket the VM sends Ethernet on, then, when `asks` says so,
+/// the socket netd asks the node for provided values on.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NetdConfig {
     pub dns_resolver: Ipv4Addr,
@@ -56,12 +73,88 @@ pub struct NetdConfig {
     pub secrets: HashMap<String, Secret>,
     /// PEM roots for checking upstream servers when relaying secrets.
     pub upstream_roots: String,
+    /// The proxy session a restored guest was saved with.
+    #[serde(default)]
+    pub session: Option<shuru_proxy::Session>,
+    /// The name of the sandbox, on each line of its egress log.
+    #[serde(default)]
+    pub sandbox: String,
+    #[serde(default)]
+    pub asks: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl NetdConfig {
+    pub fn fd_count(&self) -> usize {
+        1 + self.asks as usize
+    }
+}
+
+/// A secret with its value, or one netd asks the node for (`provided`).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Secret {
-    pub value: String,
+    #[serde(default)]
+    pub value: Option<String>,
     pub hosts: Vec<String>,
+    #[serde(default)]
+    pub provided: bool,
+    #[serde(default, rename = "in")]
+    pub scope: shuru_proxy::Scope,
+}
+
+impl Secret {
+    pub fn valued(value: String, hosts: Vec<String>, scope: shuru_proxy::Scope) -> Secret {
+        Secret {
+            value: Some(value),
+            hosts,
+            provided: false,
+            scope,
+        }
+    }
+}
+
+/// From netd to the node, on the asks socket: the value of a provided
+/// secret.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Ask {
+    pub ask: u64,
+    pub secret: String,
+}
+
+/// The answer to an `Ask`: a value and how long it lives, or why there is
+/// none. `refused` says the provider will not give this sandbox the secret,
+/// rather than that it failed.
+#[derive(Serialize, Deserialize)]
+pub struct Answer {
+    pub ask: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("ask", &self.ask)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .field("error", &self.error)
+            .field("refused", &self.refused)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secret")
+            .field("hosts", &self.hosts)
+            .field("provided", &self.provided)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -70,8 +163,25 @@ pub enum Request {
     Configure(VmmConfig),
     ConfigureNetwork(NetdConfig),
     Stop,
-    SetMemoryTarget { bytes: u64 },
+    SetMemoryTarget {
+        bytes: u64,
+    },
     Stats,
+    /// Pause the VM and save it. Three descriptors follow: the memory file,
+    /// the state file and the /proc pagemap of the VMM. The memory file is
+    /// empty and as long as guest memory, or for a restored VM a copy of
+    /// the one it was restored from. Without `resume` the VM stays paused.
+    Snapshot {
+        resume: bool,
+    },
+    /// The open connections of the guest, for netd.
+    Flows,
+    /// The bytes the guest sent out, for netd.
+    Egress,
+    /// Replace the secrets of the running guest, for netd.
+    UpdateSecrets {
+        secrets: HashMap<String, Secret>,
+    },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -82,11 +192,22 @@ pub enum Response {
         running: bool,
         ballooned_bytes: u64,
     },
-    /// The guest sees `placeholders` in place of secret values, and trusts
-    /// `ca_cert_pem` for the hosts they are relayed to.
+    /// The guest sees the session placeholders in place of secret values,
+    /// and trusts its CA for the hosts they are relayed to.
     Network {
-        placeholders: HashMap<String, String>,
-        ca_cert_pem: String,
+        session: shuru_proxy::Session,
+    },
+    Flows {
+        flows: Vec<shuru_proxy::FlowAge>,
+    },
+    /// In all, since netd started.
+    Egress {
+        bytes: u64,
+    },
+    /// The secrets are in place, but for `pending`, which the guest has no
+    /// placeholder for and which wait for the next boot.
+    Updated {
+        pending: Vec<String>,
     },
     Error {
         message: String,
@@ -238,8 +359,10 @@ mod tests {
         let config = VmmConfig {
             cpus: 2,
             memory_bytes: 1 << 30,
-            command_line: "quiet".into(),
-            initrd: false,
+            boot: Boot::Kernel {
+                command_line: "quiet".into(),
+                initrd: false,
+            },
             disk: None,
             serial: false,
             network_mac: None,
