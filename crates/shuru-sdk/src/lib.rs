@@ -100,6 +100,8 @@ pub struct SandboxConfig {
     /// Default environment variables for all commands.
     /// Merged with proxy placeholders; caller extra_env overrides both.
     pub env: HashMap<String, String>,
+    /// Who commands and shells run as. Default: root.
+    pub run_as: shuru_proto::RunAs,
 }
 
 impl Default for SandboxConfig {
@@ -118,6 +120,7 @@ impl Default for SandboxConfig {
             from: None,
             storage: StorageMode::default(),
             env: HashMap::new(),
+            run_as: shuru_proto::RunAs::default(),
         }
     }
 }
@@ -334,17 +337,7 @@ impl AsyncSandbox {
                     if ready_tx.send(Ok(())).is_err() {
                         return;
                     }
-                    run_vm_loop(
-                        booted.sandbox,
-                        booted.work_disk,
-                        &booted.data_dir,
-                        cmd_rx,
-                        booted.proxy_handle,
-                        booted.fwd_handle,
-                        #[cfg(feature = "cas")]
-                        booted.nbd_handle,
-                        booted.default_env,
-                    );
+                    run_vm_loop(booted, cmd_rx);
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -729,11 +722,36 @@ struct BootedVm {
     #[cfg(feature = "cas")]
     nbd_handle: Option<shuru_store::NbdHandle>,
     default_env: HashMap<String, String>,
+    run_as: shuru_proto::RunAs,
+}
+
+/// Build the proxy configuration for a network-enabled sandbox.
+///
+/// The public-only guard is enforced by default, matching the hosted node
+/// (RFC 0008) and the CLI. Without it, a guest on a Linux cloud host with
+/// networking enabled and no `allowed_hosts` could reach the instance
+/// metadata service and LAN addresses through the proxy. `expose_host` is the
+/// one feature that legitimately needs loopback (via the gateway), so a
+/// non-empty `expose_host` turns the guard back off.
+fn proxy_config_for(config: &SandboxConfig) -> ProxyConfig {
+    ProxyConfig {
+        secrets: config.secrets.clone(),
+        network: NetworkConfig {
+            allow: config.allowed_hosts.clone(),
+        },
+        public_only: config.expose_host.is_empty(),
+        expose_host: config.expose_host.clone(),
+        ..Default::default()
+    }
 }
 
 fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
     let default_env = config.env.clone();
-    let data_dir = config.data_dir.unwrap_or_else(shuru_vm::default_data_dir);
+    let run_as = config.run_as.clone();
+    let data_dir = config
+        .data_dir
+        .clone()
+        .unwrap_or_else(shuru_vm::default_data_dir);
 
     // Resolve asset paths
     let kernel_path = format!("{}/Image", data_dir);
@@ -853,14 +871,7 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
 
     // Set up proxy networking if enabled
     let (vm_fd, proxy_handle) = if config.allow_net {
-        let proxy_config = ProxyConfig {
-            secrets: config.secrets,
-            network: NetworkConfig {
-                allow: config.allowed_hosts,
-            },
-            expose_host: config.expose_host,
-            ..Default::default()
-        };
+        let proxy_config = proxy_config_for(&config);
 
         let (vm_fd, host_fd) = shuru_proxy::create_socketpair()?;
         let handle = shuru_proxy::start(host_fd, proxy_config)?;
@@ -933,19 +944,23 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
         #[cfg(feature = "cas")]
         nbd_handle,
         default_env,
+        run_as,
     })
 }
 
-fn run_vm_loop(
-    sandbox: shuru_vm::Sandbox,
-    work_disk: shuru_vm::WorkDisk,
-    data_dir: &str,
-    cmd_rx: std::sync::mpsc::Receiver<SandboxCmd>,
-    proxy_handle: Option<shuru_proxy::ProxyHandle>,
-    _fwd_handle: Option<shuru_vm::PortForwardHandle>,
-    #[cfg(feature = "cas")] nbd_handle: Option<shuru_store::NbdHandle>,
-    default_env: HashMap<String, String>,
-) {
+fn run_vm_loop(booted: BootedVm, cmd_rx: std::sync::mpsc::Receiver<SandboxCmd>) {
+    let BootedVm {
+        sandbox,
+        work_disk,
+        data_dir,
+        proxy_handle,
+        fwd_handle: _fwd_handle,
+        #[cfg(feature = "cas")]
+        nbd_handle,
+        default_env,
+        run_as,
+    } = booted;
+    let data_dir = data_dir.as_str();
     // Base env: config defaults, then proxy placeholders on top
     let mut env = default_env;
     if let Some(ref handle) = proxy_handle {
@@ -965,7 +980,7 @@ fn run_vm_loop(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             SandboxCmd::Exec { argv, reply } => {
-                let result = exec_command(&sandbox, &argv, &env);
+                let result = exec_command(&sandbox, &argv, &env, &run_as);
                 let _ = reply.send(result);
             }
             // Reads open their own vsock connection per call and don't mutate
@@ -1039,6 +1054,7 @@ fn run_vm_loop(
                     rows,
                     cols,
                     cwd.as_deref(),
+                    &run_as,
                 );
                 let _ = reply.send(result);
             }
@@ -1127,11 +1143,53 @@ fn exec_command(
     sandbox: &shuru_vm::Sandbox,
     argv: &[String],
     env: &HashMap<String, String>,
+    run_as: &shuru_proto::RunAs,
 ) -> Result<ExecResult> {
-    let output = sandbox.exec_buffered(argv, env)?;
+    let output = sandbox.exec_buffered(argv, env, run_as)?;
     Ok(ExecResult {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         exit_code: output.exit_code,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_sandbox_defaults_to_public_only() {
+        let config = SandboxConfig {
+            allow_net: true,
+            ..Default::default()
+        };
+        assert!(proxy_config_for(&config).public_only);
+    }
+
+    #[test]
+    fn allowed_hosts_sandbox_is_still_public_only() {
+        let config = SandboxConfig {
+            allow_net: true,
+            allowed_hosts: vec!["api.openai.com".to_string()],
+            ..Default::default()
+        };
+        let proxy = proxy_config_for(&config);
+        assert!(proxy.public_only);
+        assert_eq!(proxy.network.allow, vec!["api.openai.com".to_string()]);
+    }
+
+    #[test]
+    fn expose_host_opts_out_of_public_only() {
+        let config = SandboxConfig {
+            allow_net: true,
+            expose_host: vec![ExposeHostMapping {
+                host_port: 3000,
+                guest_port: 8080,
+            }],
+            ..Default::default()
+        };
+        let proxy = proxy_config_for(&config);
+        assert!(!proxy.public_only);
+        assert_eq!(proxy.expose_host.len(), 1);
+    }
 }

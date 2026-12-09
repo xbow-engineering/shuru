@@ -1,6 +1,8 @@
 pub mod config;
 mod device;
 mod dns;
+mod egress;
+mod flows;
 mod proxy;
 mod secrets;
 mod stack;
@@ -8,7 +10,9 @@ mod stream;
 mod substitute;
 mod tls;
 
-pub use config::ProxyConfig;
+pub use config::{Provided, ProxyConfig, Refused, Scope, SecretConfig, SecretProvider};
+pub use egress::{Egress, EgressLog};
+pub use flows::{FlowAge, Flows};
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -18,10 +22,11 @@ use std::sync::{Arc, RwLock};
 
 use lru::LruCache;
 use proxy::ProxyEngine;
+use secrets::SecretResolver;
 use stack::NetworkStack;
 use tls::CertificateAuthority;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Cache of IPs that the proxy is allowed to connect to.
 /// Populated by DNS resolution of allowed domains. When the domain allowlist
@@ -44,6 +49,48 @@ pub struct ProxyHandle {
     pub placeholders: HashMap<String, String>,
     /// CA certificate in PEM format (for injecting into guest trust store).
     pub ca_cert_pem: Vec<u8>,
+    ca_key_pem: String,
+    /// The open connections of the guest and when each last carried bytes.
+    pub flows: Arc<Flows>,
+    /// The bytes the guest sent out.
+    pub egress: Arc<Egress>,
+    secrets: Arc<SecretResolver>,
+}
+
+/// What a guest keeps from the proxy that served it: the CA it trusts and
+/// the placeholders in its environment. A restored guest gets a proxy
+/// started from the session of the one it was saved with.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Session {
+    pub ca_cert_pem: String,
+    pub ca_key_pem: String,
+    pub placeholders: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("secrets", &self.placeholders.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProxyHandle {
+    /// Replaces the secrets of a running guest. Values and hosts of those it
+    /// has placeholders for apply from the next request, and those left out
+    /// are no longer substituted. Returns the names it has no placeholder
+    /// for, which wait for a new session.
+    pub fn update_secrets(&self, secrets: HashMap<String, SecretConfig>) -> Vec<String> {
+        self.secrets.update(secrets)
+    }
+
+    pub fn session(&self) -> Session {
+        Session {
+            ca_cert_pem: String::from_utf8_lossy(&self.ca_cert_pem).into_owned(),
+            ca_key_pem: self.ca_key_pem.clone(),
+            placeholders: self.placeholders.clone(),
+        }
+    }
 }
 
 /// Generate a unique placeholder token for a secret.
@@ -129,18 +176,46 @@ fn set_sockbuf(fd: RawFd, opt: libc::c_int, want: libc::c_int) -> libc::c_int {
 /// - `host_fd`: the host end of the socketpair (raw L2 Ethernet frames)
 /// - `config`: proxy configuration (secrets, network rules)
 pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle> {
+    start_session(host_fd, config, None)
+}
+
+/// `start`, carrying on `session` when given. The guest keeps the
+/// placeholders of its session, so a configured secret it has none for waits
+/// for a new session, and one of the session the config no longer has is not
+/// substituted.
+pub fn start_session(
+    host_fd: RawFd,
+    config: ProxyConfig,
+    session: Option<Session>,
+) -> anyhow::Result<ProxyHandle> {
     // Install rustls crypto provider (process-wide, idempotent)
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let ca = CertificateAuthority::new()?;
-    let upstream_ssl = proxy::upstream_connector(&config)?;
+    let (ca, placeholders) = match session {
+        Some(session) => {
+            let mut pending: Vec<_> = config
+                .secrets
+                .keys()
+                .filter(|name| !session.placeholders.contains_key(*name))
+                .collect();
+            if !pending.is_empty() {
+                pending.sort();
+                warn!("secrets {pending:?} wait for the next boot: the guest has no placeholder for them");
+            }
+            let ca = CertificateAuthority::from_pem(&session.ca_cert_pem, &session.ca_key_pem)?;
+            (ca, session.placeholders)
+        }
+        None => {
+            let placeholders = config
+                .secrets
+                .keys()
+                .map(|name| (name.clone(), generate_placeholder()))
+                .collect();
+            (CertificateAuthority::new()?, placeholders)
+        }
+    };
     let ca_cert_pem = ca.ca_cert_pem();
-
-    // Generate placeholder tokens for each secret
-    let mut placeholders = HashMap::new();
-    for name in config.secrets.keys() {
-        placeholders.insert(name.clone(), generate_placeholder());
-    }
+    let ca_key_pem = ca.ca_key_pem();
 
     let allowed_ips: AllowedIps = Arc::new(RwLock::new(LruCache::new(
         NonZeroUsize::new(ALLOWED_IPS_CAPACITY).expect("non-zero capacity"),
@@ -148,17 +223,20 @@ pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle>
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let flows = Arc::new(Flows::default());
+    let stack_flows = flows.clone();
+    let gate = egress::Gate::new(&config, std::time::Instant::now());
+    let secrets = Arc::new(SecretResolver::new(&config, placeholders.clone()));
+    let mut engine = ProxyEngine::new(config, event_rx, cmd_tx, ca, secrets.clone(), allowed_ips)?;
+    let egress = engine.egress();
 
     let stack_thread = std::thread::Builder::new()
         .name("shuru-netstack".into())
         .spawn(move || {
-            let mut stack = NetworkStack::new(host_fd, event_tx, cmd_rx);
+            let mut stack = NetworkStack::new(host_fd, event_tx, cmd_rx, stack_flows, gate);
             stack.run();
         })?;
 
-    let proxy_config = config;
-    let proxy_placeholders = placeholders.clone();
-    let proxy_allowed_ips = allowed_ips.clone();
     let runtime_thread = std::thread::Builder::new()
         .name("shuru-proxy".into())
         .spawn(move || {
@@ -168,18 +246,7 @@ pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle>
                 .build()
                 .expect("failed to create tokio runtime for proxy");
 
-            rt.block_on(async move {
-                let mut engine = ProxyEngine::new(
-                    proxy_config,
-                    event_rx,
-                    cmd_tx,
-                    ca,
-                    proxy_placeholders,
-                    proxy_allowed_ips,
-                    upstream_ssl,
-                );
-                engine.run().await;
-            });
+            rt.block_on(engine.run());
         })?;
 
     info!("proxy started");
@@ -189,5 +256,9 @@ pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle>
         _runtime_thread: runtime_thread,
         placeholders,
         ca_cert_pem,
+        ca_key_pem,
+        flows,
+        egress,
+        secrets,
     })
 }

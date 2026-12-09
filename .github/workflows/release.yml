@@ -12,20 +12,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The guest has the host architecture, so each OS image is built on a
+  # runner of its own architecture.
   build-os-image:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
           egress-policy: audit
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.arch }}-unknown-linux-musl
 
       - name: Install musl toolchain and kernel build deps
         run: |
@@ -34,9 +43,13 @@ jobs:
             libelf-dev libssl-dev wget xz-utils
 
       - name: Build shuru-guest
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build -p shuru-guest --target aarch64-unknown-linux-musl --release
+        run: |
+          if [ "${{ matrix.arch }}" = aarch64 ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          else
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+          fi
+          cargo build -p shuru-guest --target ${{ matrix.arch }}-unknown-linux-musl --release
 
       - name: Build OS image
         run: ./scripts/prepare-rootfs.sh
@@ -45,29 +58,29 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME}"
           DATA_DIR="${HOME}/.local/share/shuru"
-          tar czf "shuru-os-${VERSION}-aarch64.tar.gz" \
+          tar czf "shuru-os-${VERSION}-${{ matrix.arch }}.tar.gz" \
             -C "${DATA_DIR}" \
             Image initramfs.cpio rootfs.ext4
 
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: os-image
+          name: os-image-${{ matrix.arch }}
           path: shuru-os-*.tar.gz
           retention-days: 1
 
   build-cli-darwin:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
           egress-policy: audit
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
       - name: Build CLI
         run: cargo build -p shuru-cli --release
@@ -83,24 +96,31 @@ jobs:
             shuru
 
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cli-binary-darwin
           path: shuru-*.tar.gz
           retention-days: 1
 
   build-cli-linux:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
           egress-policy: audit
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
       - name: Build CLI
         run: cargo build -p shuru-cli --release
@@ -108,14 +128,14 @@ jobs:
       - name: Package CLI binary
         run: |
           VERSION="${GITHUB_REF_NAME}"
-          tar czf "shuru-${VERSION}-linux-aarch64.tar.gz" \
+          tar czf "shuru-${VERSION}-linux-${{ matrix.arch }}.tar.gz" \
             -C target/release \
             shuru
 
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: cli-binary-linux
+          name: cli-binary-linux-${{ matrix.arch }}
           path: shuru-*.tar.gz
           retention-days: 1
 
@@ -124,24 +144,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
           egress-policy: audit
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: os-image
           path: artifacts/
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: cli-binary-darwin
-          path: artifacts/
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: cli-binary-linux
-          path: artifacts/
+          merge-multiple: true
 
       - name: Create release
         uses: step-security/action-gh-release@44319d37c8b7966bf07f89f0cbf63408141446df # v3.0.3
@@ -159,17 +169,17 @@ jobs:
     if: ${{ !contains(github.ref_name, '-') }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
           egress-policy: audit
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: superhq-ai/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       - name: Download CLI artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: cli-binary-darwin
           path: /tmp/artifact
@@ -177,7 +187,7 @@ jobs:
       - name: Update formula
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          SHA256=$(sha256sum /tmp/artifact/shuru-${GITHUB_REF_NAME}-darwin-aarch64.tar.gz | awk '{print $1}')
+          SHA256=$(sha256sum "/tmp/artifact/shuru-${GITHUB_REF_NAME}-darwin-aarch64.tar.gz" | awk '{print $1}')
           sed -i "s/version \".*\"/version \"${VERSION}\"/" Formula/shuru.rb
           sed -i "s/sha256 \".*\"/sha256 \"${SHA256}\"/" Formula/shuru.rb
 

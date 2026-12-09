@@ -63,8 +63,8 @@ impl Write for Capped {
 use shuru_proto::{
     frame, ChmodRequest, CopyRequest, DiscardRequest, ExecRequest, ForwardRequest, ForwardResponse,
     FsOkResponse, MkdirRequest, MountRequest, MountResponse, PortMapping, ReadDirRequest,
-    ReadDirResponse, ReadFileRequest, RemoveRequest, RenameRequest, ShutdownResponse, StatRequest,
-    StatResponse, WatchRequest, WriteFileRequest, WriteFileResponse, VSOCK_PORT,
+    ReadDirResponse, ReadFileRequest, RemoveRequest, RenameRequest, RunAs, ShutdownResponse,
+    StatRequest, StatResponse, WatchRequest, WriteFileRequest, WriteFileResponse, VSOCK_PORT,
     VSOCK_PORT_FORWARD,
 };
 
@@ -456,6 +456,16 @@ impl Sandbox {
             .map_err(|e| anyhow::anyhow!("Failed to set memory target: {}", e))
     }
 
+    /// Starts the guest services with `env` under the env of their files.
+    /// Send it first after `start`: commands wait for it, and the guest
+    /// starts the services without it after a few seconds.
+    pub fn start_services(&self, env: &HashMap<String, String>) -> Result<()> {
+        let mut stream = self.connect_vsock()?;
+        stream.set_read_timeout(Some(SERVICE_ENV_TIMEOUT))?;
+        stream.set_write_timeout(Some(SERVICE_ENV_TIMEOUT))?;
+        shuru_proto::send_service_env(&mut stream, env).context("starting the guest services")
+    }
+
     /// Block until the guest control server accepts vsock connections.
     pub fn wait_ready(&self) -> Result<()> {
         let stream = self.connect_vsock()?;
@@ -503,10 +513,11 @@ impl Sandbox {
         &self,
         argv: &[impl AsRef<str>],
         env: &HashMap<String, String>,
+        run_as: &RunAs,
     ) -> Result<ExecOutput> {
         let mut stdout = Capped::default();
         let mut stderr = Capped::default();
-        let exit_code = self.exec_with_env(argv, env, &mut stdout, &mut stderr)?;
+        let exit_code = self.exec_with_env(argv, env, run_as, &mut stdout, &mut stderr)?;
         Ok(ExecOutput {
             stdout: stdout.0,
             stderr: stderr.0,
@@ -514,21 +525,22 @@ impl Sandbox {
         })
     }
 
-    /// Run a command non-interactively over vsock, streaming output to the
-    /// provided writers. Returns the guest process exit code.
+    /// Run a command as root non-interactively over vsock, streaming
+    /// output to the provided writers. Returns the guest process exit code.
     pub fn exec(
         &self,
         argv: &[impl AsRef<str>],
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> Result<i32> {
-        self.exec_with_env(argv, &HashMap::new(), stdout, stderr)
+        self.exec_with_env(argv, &HashMap::new(), &RunAs::default(), stdout, stderr)
     }
 
     pub fn exec_with_env(
         &self,
         argv: &[impl AsRef<str>],
         env: &HashMap<String, String>,
+        run_as: &RunAs,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> Result<i32> {
@@ -546,6 +558,8 @@ impl Sandbox {
             cols: None,
             cwd: None,
             id: None,
+            before_services: false,
+            run_as: run_as.clone(),
         };
         frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
 
@@ -565,7 +579,7 @@ impl Sandbox {
                 }
                 Some((frame::ERROR, payload)) => {
                     let msg = String::from_utf8_lossy(&payload);
-                    write!(stderr, "guest error: {}", msg)?;
+                    writeln!(stderr, "guest error: {}", msg)?;
                     exit_code = 1;
                     break;
                 }
@@ -623,6 +637,7 @@ impl Sandbox {
         let req = WriteFileRequest {
             path: path.to_string(),
             len: content.len() as u64,
+            ..Default::default()
         };
         frame::send_json(&mut writer, frame::WRITE_FILE_REQ, &req)?;
         for chunk in content.chunks(frame::FILE_CHUNK) {
@@ -745,6 +760,7 @@ impl Sandbox {
 
         let req = ReadDirRequest {
             path: path.to_string(),
+            ..Default::default()
         };
         frame::send_json(&mut writer, frame::READ_DIR_REQ, &req)?;
 
@@ -826,6 +842,7 @@ impl Sandbox {
                 src: src.to_string(),
                 dst: dst.to_string(),
                 recursive,
+                ..Default::default()
             },
         )
     }
@@ -836,6 +853,7 @@ impl Sandbox {
             &ChmodRequest {
                 path: path.to_string(),
                 mode,
+                ..Default::default()
             },
         )
     }
@@ -849,6 +867,7 @@ impl Sandbox {
         argv: &[impl AsRef<str>],
         env: &HashMap<String, String>,
         cwd: Option<&str>,
+        run_as: &RunAs,
     ) -> Result<(TcpStream, u64)> {
         let stream = self.connect_vsock()?;
         let mut writer = stream.try_clone()?;
@@ -867,6 +886,8 @@ impl Sandbox {
             cols: None,
             cwd: cwd.map(|s| s.to_string()),
             id: Some(id),
+            before_services: false,
+            run_as: run_as.clone(),
         };
         frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
 
@@ -900,8 +921,9 @@ impl Sandbox {
         env: &HashMap<String, String>,
         rows: u16,
         cols: u16,
+        run_as: &RunAs,
     ) -> Result<TcpStream> {
-        self.open_shell_with_cwd(argv, env, rows, cols, None)
+        self.open_shell_with_cwd(argv, env, rows, cols, None, run_as)
     }
 
     pub fn open_shell_with_cwd(
@@ -911,6 +933,7 @@ impl Sandbox {
         rows: u16,
         cols: u16,
         cwd: Option<&str>,
+        run_as: &RunAs,
     ) -> Result<TcpStream> {
         let stream = self.connect_vsock()?;
         let mut writer = stream.try_clone()?;
@@ -926,6 +949,8 @@ impl Sandbox {
             cols: Some(cols),
             cwd: cwd.map(|s| s.to_string()),
             id: None,
+            before_services: false,
+            run_as: run_as.clone(),
         };
         frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
 
@@ -944,6 +969,7 @@ impl Sandbox {
         let req = WatchRequest {
             path: path.to_string(),
             recursive,
+            detail: false,
         };
         frame::send_json(&mut writer, frame::WATCH_REQ, &req)?;
 
@@ -954,7 +980,12 @@ impl Sandbox {
     /// Puts the host terminal in raw mode, relays I/O bidirectionally over
     /// vsock, and handles SIGWINCH for window resize.
     /// Returns the guest process exit code.
-    pub fn shell(&self, argv: &[impl AsRef<str>], env: &HashMap<String, String>) -> Result<i32> {
+    pub fn shell(
+        &self,
+        argv: &[impl AsRef<str>],
+        env: &HashMap<String, String>,
+        run_as: &RunAs,
+    ) -> Result<i32> {
         let stdin_fd = std::io::stdin().as_raw_fd();
         let (rows, cols) = terminal::terminal_size(stdin_fd);
 
@@ -974,6 +1005,8 @@ impl Sandbox {
             cols: Some(cols),
             cwd: None,
             id: None,
+            before_services: false,
+            run_as: run_as.clone(),
         };
         frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
 
@@ -1217,6 +1250,7 @@ impl GuestVm {
 /// Upper bound on a graceful shutdown. Covers the slowest service stop
 /// timeout an image can reasonably declare, plus the sync.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
+const SERVICE_ENV_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn shutdown_handshake(stream: TcpStream) -> Result<ShutdownResponse> {
     let mut writer = stream.try_clone()?;
@@ -1274,7 +1308,11 @@ fn open_forward_stream(vm: &GuestVm, guest_port: u16) -> Result<TcpStream> {
     let _ = vsock_stream.set_nodelay(true);
 
     // Send forward request
-    let req = ForwardRequest { port: guest_port };
+    let req = ForwardRequest {
+        port: guest_port,
+        host: None,
+        whole_close: false,
+    };
     frame::send_json(&mut vsock_stream, frame::FWD_REQ, &req)?;
 
     // Read response frame
